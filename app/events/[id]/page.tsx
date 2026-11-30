@@ -1,14 +1,13 @@
 import type { Metadata } from "next";
-import { cache } from "react";
 import { dehydrate, HydrationBoundary } from "@tanstack/react-query";
-import { connectToDb } from "@/lib/db";
-import { getCachedSingleEventData } from "@/server/lib/getSingleEventData";
 import { getQueryClient } from "@/lib/get-query-client";
 import { absoluteUrl, SITE_URL, DEFAULT_OG_IMAGE } from "@/lib/seo";
 import JsonLd from "@/components/SEO/JsonLd";
 import EventDetailPage from "@/components/Event/SingleEventPage";
 import { formatEventJsonLdDateTime } from "@/lib/event-date";
 import { deriveAddressRegion, extractAuStateFromCity } from "@/lib/au-address";
+import { generateSlug } from "@/server/lib/slug";
+import { getEvent, normalizeSlug } from "./get-event";
 
 type Props = { params: Promise<{ id: string }> };
 
@@ -16,40 +15,6 @@ function truncate(text: string, max: number) {
   if (!text) return text;
   return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
 }
-
-// Matches the client page's own slug normalization (SingleEventPage.tsx) so
-// the server-fetched data lands under the same React Query key the client
-// hook (useGetSingleEvent) looks for — in practice a no-op, since real
-// slugs are already lowercase/alphanumeric, but keeps them guaranteed
-// identical rather than assumed identical.
-function normalizeSlug(id: string) {
-  return id.toLowerCase().replace(/[^a-z0-9]/g, "");
-}
-
-// cache() dedupes this within a single request, so generateMetadata and the
-// page body share one call — which itself hits getCachedSingleEventData,
-// a 60s-revalidated cache shared across requests/users (see
-// server/lib/getSingleEventData.ts for why and its staleness tradeoffs).
-//
-// connectToDb() swallows its own connection errors instead of throwing
-// (lib/db.ts), so a transient DB hiccup leaves the connection not actually
-// ready and the query below fails on its own (Mongoose's buffering-timeout
-// error) — uncaught, that was taking down the whole page with a 500 even
-// though this is purely an SEO/metadata enhancement layered on top of a
-// page whose real content comes from the client component's own fetch. A
-// failure here should degrade to "render without the enhancement", never
-// crash the page.
-const getEvent = cache(async (slug: string) => {
-  try {
-    await connectToDb();
-    return await getCachedSingleEventData(normalizeSlug(slug));
-  } catch (err) {
-    console.error(`getEvent(${slug}): DB fetch failed, degrading gracefully`, err);
-    // undefined (DB error) vs null (query ran, no such event) — generateMetadata
-    // and Page below only noindex the genuine case, not a transient hiccup.
-    return undefined;
-  }
-});
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { id } = await params;
@@ -71,7 +36,9 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
       `${event.title}${place ? ` in ${place}` : ""}. Find event details and get your ticket on What's Happening Australia.`,
     160,
   );
-  const url = absoluteUrl(`/events/${id}`);
+  // event.slug, not the raw URL param — keeps the uppercase/ObjectId
+  // variants this route also resolves from claiming their own canonical.
+  const url = absoluteUrl(`/events/${event.slug || id}`);
   const image = event.image ? { url: event.image, alt: event.title } : DEFAULT_OG_IMAGE;
 
   return {
@@ -99,8 +66,12 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default async function Page({ params }: Props) {
   const { id } = await params;
+
+  // Case canonicalization and the not-found check both already happened in
+  // layout.tsx (must run there, outside loading.tsx's Suspense boundary —
+  // see that file's comment) — getEvent() here is the same cache()-deduped
+  // call, so this doesn't re-query.
   const event = await getEvent(id);
-  const url = absoluteUrl(`/events/${id}`);
 
   const queryClient = getQueryClient();
   if (event) {
@@ -115,8 +86,12 @@ export default async function Page({ params }: Props) {
   }
 
   if (!event) {
+    // DB error (undefined) — degrade gracefully rather than 404 a page
+    // that may well exist once the DB is reachable again.
     return <EventDetailPage />;
   }
+
+  const url = absoluteUrl(`/events/${event.slug || id}`);
 
   const startDate = formatEventJsonLdDateTime(event.dateRange?.from, event.startTime);
   const endDate = formatEventJsonLdDateTime(event.dateRange?.to, event.endTime);
@@ -156,6 +131,67 @@ export default async function Page({ params }: Props) {
         }
       : null;
 
+  // validFrom: Google wants "when this offer became available", which we
+  // don't track separately from when the listing itself was created —
+  // using that as a stand-in is approximate but still more honest than
+  // omitting the field or reusing startDate (tickets don't go on sale the
+  // moment the event starts).
+  const validFrom = event.createdAt ? new Date(event.createdAt).toISOString() : undefined;
+
+  function optionAvailability(option: any): string {
+    if (option.capacity == null) return "https://schema.org/InStock";
+    const taken = (option.sold ?? 0) + (option.held ?? 0);
+    return taken >= option.capacity ? "https://schema.org/SoldOut" : "https://schema.org/InStock";
+  }
+
+  // Internal (price_category !== "external"/"registration") tickets are
+  // bought right on this page, so each Offer's url is the event page
+  // itself. Some paid events price per ticket tier via `options` (e.g.
+  // "VIP"/"General") instead of a single top-level ticket_price — those
+  // previously got no Offer at all, same gap the external-ticketing case
+  // had before this (now fixed below): one Offer per priced tier, since
+  // Event.offers accepts an array for exactly this case.
+  const pricedOptions = Array.isArray(event.options)
+    ? event.options.filter((o: any) => o.price != null)
+    : [];
+
+  const offersJsonLd =
+    event.price_category === "registration"
+      ? null
+      : event.price_category === "external"
+        ? event.ticket_link
+          ? {
+              "@type": "Offer",
+              url: event.ticket_link,
+              availability: "https://schema.org/InStock",
+              priceCurrency: "AUD",
+              ...(event.ticket_price != null && { price: event.ticket_price }),
+              ...(validFrom && { validFrom }),
+            }
+          : null
+        : pricedOptions.length > 0
+          ? pricedOptions.map((o: any) => ({
+              "@type": "Offer",
+              name: o.name,
+              price: o.price,
+              priceCurrency: "AUD",
+              availability: optionAvailability(o),
+              url,
+              ...(validFrom && { validFrom }),
+            }))
+          : event.ticket_price != null
+            ? {
+                "@type": "Offer",
+                price: event.ticket_price,
+                priceCurrency: "AUD",
+                availability: "https://schema.org/InStock",
+                url,
+                ...(validFrom && { validFrom }),
+              }
+            : null;
+
+  const organizerBusinessSlug = event.user?.slug || generateSlug(event.user?.business_name || "");
+
   const eventJsonLd = location && {
     "@context": "https://schema.org",
     "@type": "Event",
@@ -168,19 +204,20 @@ export default async function Page({ params }: Props) {
     location,
     image: event.image ? [event.image] : [DEFAULT_OG_IMAGE.url],
     url,
+    // No `performer` — host_name is the event's own host/organizer contact
+    // (the UI literally labels it "Host"), not the performing act. Schema.org
+    // Event.performer should only ever reflect real performer data, which we
+    // don't currently store, so it's correctly omitted rather than guessed.
     ...(event.user?.business_name && {
-      organizer: { "@type": "Organization", name: event.user.business_name },
+      organizer: {
+        "@type": "Organization",
+        name: event.user.business_name,
+        ...(organizerBusinessSlug && {
+          url: absoluteUrl(`/businesses/${organizerBusinessSlug}`),
+        }),
+      },
     }),
-    ...(event.price_category !== "registration" &&
-      event.ticket_price != null && {
-        offers: {
-          "@type": "Offer",
-          price: event.ticket_price,
-          priceCurrency: "AUD",
-          availability: "https://schema.org/InStock",
-          url,
-        },
-      }),
+    ...(offersJsonLd && { offers: offersJsonLd }),
   };
 
   const breadcrumbJsonLd = {
